@@ -1,0 +1,1127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vision Pro 界面：信息与备忘录</title>
+
+    <!-- 引入 TensorFlow.js 和 Hand Pose Detection 库 -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/hand-pose-detection"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915"></script>
+
+    <!-- 引入 Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <style>
+        /* 1. 全屏摄像头背景 (保持镜像，使画面看起来像镜子) */
+        #video-background {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+            z-index: -10;
+            filter: brightness(0.7);
+            /* 保持 CSS 镜像，实现镜面效果 */
+            transform: scaleX(-1); 
+            display: none; 
+        }
+
+        /* 2. 关键点绘制画布 (移除镜像，确保节点绘制位置正确) */
+        #overlay-canvas {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: -5;
+            pointer-events: none;
+        }
+        
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #000;
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 1rem;
+            color: #e5e5e5;
+            overflow: hidden;
+        }
+
+        /* 3. 模拟 Vision Pro 的玻璃图标 */
+        .app-icon-wrapper {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: flex-start;
+            cursor: default;
+            user-select: none;
+            transition: transform 0.2s ease-out, box-shadow 0.2s ease-out, opacity 0.5s ease-out;
+            margin: 0.75rem; 
+            width: 90px; 
+        }
+
+        /* Icon Animation Start State: 初始隐藏在中央 */
+        .app-icon-wrapper.initial-hidden {
+            opacity: 0;
+            transform: scale(0.5) translateY(100px);
+        }
+
+        .app-icon {
+            width: 80px;
+            height: 80px;
+            border-radius: 50%;
+            background-color: rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(16px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            box-shadow: 0 4px 30px rgba(0, 0, 0, 0.4);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 2.5rem;
+            transition: all 0.2s ease-out;
+        }
+
+        .app-icon-label {
+            margin-top: 0.5rem;
+            font-size: 0.8rem;
+            color: #ccc;
+            text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+        }
+
+        .icon-row {
+            display: flex;
+            justify-content: center;
+            width: 100%;
+        }
+
+        /* 悬浮/选中时的样式 (凝视) - 保持绿色微光 */
+        .app-icon-wrapper.hovered .app-icon {
+            border: 4px solid #10b981; 
+            box-shadow: 0 0 30px rgba(16, 185, 129, 0.8), 0 0 100px rgba(16, 185, 129, 0.4);
+            transform: scale(1.15); 
+        }
+
+        /* 捏合激活时的样式 (应用于图标或面板元素) - 替换为青色微光 */
+        .pinching-feedback {
+            border: 4px solid #67e8f9; /* Tailwind cyan-300 */
+            box-shadow: 0 0 30px rgba(103, 232, 249, 0.8), 0 0 100px rgba(103, 232, 249, 0.4);
+            transform: scale(1.1);
+        }
+        
+        /* 点击时的反馈样式 (应用于图标或面板元素) - 移除边框和阴影，只保留缩小效果和背景色 */
+        .clicked-feedback {
+            background-color: rgba(103, 232, 249, 0.4) !important; /* Soft transparent cyan */
+            /* 移除边框和阴影，只保留缩放动画 */
+            border: none !important; 
+            box-shadow: none !important;
+            transform: scale(0.95) !important;
+        }
+
+        /* 4. 通用应用面板 (App Panel) */
+        .app-panel {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 50;
+            background-color: rgba(0, 0, 0, 0.1); 
+            backdrop-filter: blur(20px); 
+            
+            /* 居中弹出动画 */
+            transform: scale(0.5); 
+            transition: opacity 0.4s cubic-bezier(0.25, 0.46, 0.45, 0.94), transform 0.4s cubic-bezier(0.25, 0.46, 0.45, 0.94); 
+            
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            color: white;
+            opacity: 0;
+            pointer-events: none; /* 默认不可交互 */
+        }
+
+        .app-panel.open {
+            transform: scale(1); 
+            opacity: 1;
+            pointer-events: all;
+        }
+
+        .panel-content {
+            background: rgba(255, 255, 255, 0.2); 
+            border: 1px solid rgba(255, 255, 255, 0.3); 
+            box-shadow: 0 10px 40px 0 rgba(0, 0, 0, 0.5);
+            border-radius: 24px;
+            width: 90%;
+            max-width: 650px;
+            height: 85vh;
+            padding: 2rem;
+            overflow-y: auto;
+        }
+
+        /* 5. 通用交互元素高亮 (凝视) */
+        .interactive-item {
+            padding: 0.75rem 1rem;
+            border-radius: 12px;
+            cursor: pointer;
+            transition: all 0.2s;
+            margin: 0.25rem 0;
+        }
+
+        .item-highlighted {
+            background-color: rgba(255, 255, 255, 0.15) !important; 
+            transform: scale(1.02); 
+            transition: all 0.15s ease-out;
+        }
+        
+        /* 关闭按钮样式 */
+        .panel-close-btn {
+            background-color: rgba(107, 114, 128, 0.5);
+            padding: 0.5rem;
+            border-radius: 9999px;
+            width: 40px;
+            height: 40px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: all 0.2s;
+        }
+
+        .panel-close-btn.item-highlighted {
+            background-color: rgba(255, 255, 255, 0.3) !important;
+            transform: scale(1.1);
+        }
+        /* 关闭按钮捏合反馈 - 替换为透明青色 */
+        .panel-close-btn.pinching-feedback {
+            background-color: rgba(103, 232, 249, 0.4) !important;
+            transform: scale(0.95) !important;
+        }
+        
+        /* 新增: 阈值选项的样式 */
+        .threshold-option {
+            background-color: rgba(255, 255, 255, 0.1);
+            color: #ccc;
+            padding: 0.5rem 1rem;
+            border-radius: 8px;
+            transition: all 0.2s;
+            font-weight: 600;
+        }
+
+        .threshold-option.selected {
+            background-color: #67e8f9; /* cyan-300 */
+            color: #164e63; /* cyan-900 */
+            border: 2px solid #06b6d4; /* cyan-500 */
+            transform: scale(1.05);
+        }
+
+        .threshold-option.pinching-feedback {
+            background-color: #06b6d4 !important; /* 更深的青色，增强捏合视觉反馈 */
+            transform: scale(0.95) !important;
+        }
+        
+    </style>
+</head>
+<body>
+    <!-- 摄像头视频流背景 -->
+    <video id="video-background" autoplay playsinline muted></video>
+    
+    <!-- 手部关键点绘制画布 -->
+    <canvas id="overlay-canvas"></canvas>
+
+    <div class="w-full h-full p-4 relative z-10">
+        <!-- 头部状态区 (调试参数) -->
+        <div id="status-container" class="absolute top-0 left-0 w-full p-1 z-20 flex justify-center pointer-events-none">
+            <div id="status-text" class="text-xs font-mono h-auto p-1 px-4 rounded-b-lg bg-gray-900/70 text-gray-400 shadow-xl border-t border-gray-700/50 w-auto text-center min-w-[500px] max-w-xl flex items-center justify-center">
+                正在加载摄像头...
+            </div>
+        </div>
+
+        <!-- 核心图标网格 -->
+        <div class="flex flex-col justify-center items-center h-screen max-w-5xl mx-auto">
+
+            <!-- Row 1: 4 Icons -->
+            <div class="icon-row">
+                <div id="app-icon-1" class="app-icon-wrapper initial-hidden" data-app-name="电话" data-panel-id="none">
+                    <div class="app-icon bg-green-500/60 text-white">📞</div>
+                    <span class="app-icon-label">电话</span>
+                </div>
+                
+                <!-- 信息图标 -->
+                <div id="app-icon-2" class="app-icon-wrapper initial-hidden" data-app-name="信息" data-panel-id="messages">
+                    <div class="app-icon bg-blue-500/60 text-white">💬</div>
+                    <span class="app-icon-label">信息</span>
+                </div>
+                
+                <div id="app-icon-3" class="app-icon-wrapper initial-hidden" data-app-name="邮件" data-panel-id="none">
+                    <div class="app-icon bg-blue-400/60 text-white">✉️</div>
+                    <span class="app-icon-label">邮件</span>
+                </div>
+
+                <div id="app-icon-4" class="app-icon-wrapper initial-hidden" data-app-name="日历" data-panel-id="none">
+                    <div class="app-icon bg-red-600/60 text-white">📅</div>
+                    <span class="app-icon-label">日历</span>
+                </div>
+            </div>
+
+            <!-- Row 2: 5 Icons -->
+            <div class="icon-row">
+                <div id="app-icon-5" class="app-icon-wrapper initial-hidden" data-app-name="照片" data-panel-id="none">
+                    <div class="app-icon bg-yellow-500/60 text-white">🖼️</div>
+                    <span class="app-icon-label">照片</span>
+                </div>
+                
+                <div id="app-icon-6" class="app-icon-wrapper initial-hidden" data-app-name="音乐" data-panel-id="none">
+                    <div class="app-icon bg-black/60 text-white">🎵</div>
+                    <span class="app-icon-label">音乐</span>
+                </div>
+                
+                <div id="app-icon-7" class="app-icon-wrapper initial-hidden" data-app-name="Safari" data-panel-id="none">
+                    <div class="app-icon bg-blue-600/60 text-white">🌐</div>
+                    <span class="app-icon-label">浏览器</span>
+                </div>
+                
+                <!-- 设置图标 - 触发界面跳转 -->
+                <div id="app-icon-8" class="app-icon-wrapper initial-hidden" data-app-name="设置" data-panel-id="settings">
+                    <div class="app-icon bg-gray-500/60 text-white">⚙️</div>
+                    <span class="app-icon-label">设置</span>
+                </div>
+
+                <!-- 备忘录图标 -->
+                <div id="app-icon-9" class="app-icon-wrapper initial-hidden" data-app-name="备忘录" data-panel-id="notes">
+                    <div class="app-icon bg-yellow-300/60 text-gray-900">📝</div>
+                    <span class="app-icon-label">备忘录</span>
+                </div>
+            </div>
+
+            <!-- Row 3: 4 Icons -->
+            <div class="icon-row">
+                <div id="app-icon-10" class="app-icon-wrapper initial-hidden" data-app-name="App Store" data-panel-id="none">
+                    <div class="app-icon bg-blue-400/60 text-white">🛍️</div>
+                    <span class="app-icon-label">App Store</span>
+                </div>
+                
+                <div id="app-icon-11" class="app-icon-wrapper initial-hidden" data-app-name="地图" data-panel-id="none">
+                    <div class="app-icon bg-green-700/60 text-white">🗺️</div>
+                    <span class="app-icon-label">地图</span>
+                </div>
+
+                <div id="app-icon-12" class="app-icon-wrapper initial-hidden" data-app-name="文件" data-panel-id="none">
+                    <div class="app-icon bg-gray-400/60 text-white">📁</div>
+                    <span class="app-icon-label">文件</span>
+                </div>
+
+                <div id="app-icon-13" class="app-icon-wrapper initial-hidden" data-app-name="健身" data-panel-id="none">
+                    <div class="app-icon bg-purple-600/60 text-white">🏃</div>
+                    <span class="app-icon-label">健身</span>
+                </div>
+            </div>
+        </div>
+
+        <p id="camera-status" class="absolute bottom-4 left-4 text-sm text-red-400 font-medium hidden">摄像头加载失败或未授权。</p>
+    </div>
+
+    <!-- 1. 设置面板 (Settings Panel) - 结构更新 -->
+    <div id="settings-panel" class="app-panel">
+        <div class="panel-content">
+            <div class="flex justify-between items-center mb-6">
+                <h1 class="text-4xl font-bold">设置</h1>
+                <button id="settings-close-btn" class="panel-close-btn cursor-pointer" data-item-type="close">
+                    <!-- 使用 Lucide X 图标的 SVG -->
+                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="w-6 h-6">
+                        <path d="M18 6 6 18" />
+                        <path d="m6 6 12 12" />
+                    </svg>
+                </button>
+            </div>
+
+            <div class="text-xl font-bold text-gray-200 mt-8 mb-4">系统配置</div>
+            <div class="space-y-1">
+                <div class="interactive-item flex justify-between items-center border-b border-white/10">
+                    <span>网络与无线</span>
+                    <span class="text-gray-400">Wi-Fi, 蓝牙</span>
+                </div>
+                <div class="interactive-item flex justify-between items-center border-b border-white/10">
+                    <span>显示与亮度</span>
+                    <span class="text-gray-400">自动亮度, 颜色</span>
+                </div>
+                <div class="interactive-item flex justify-between items-center border-b border-white/10">
+                    <span>控制中心</span>
+                    <span class="text-gray-400">自定义</span>
+                </div>
+            </div>
+
+            <div class="text-xl font-bold text-gray-200 mt-8 mb-4">手势交互设置</div>
+            <div class="space-y-4">
+                <div class="flex flex-col border-b border-white/10 pb-4">
+                    <div class="flex justify-between items-center mb-3">
+                         <!-- 移除 interactive-item 类，因为我们只追踪里面的选项 -->
+                        <span class="text-gray-300">捏合灵敏度阈值 (当前: <span id="current-pinch-threshold" class="font-bold text-cyan-300">0.15</span>)</span>
+                        <span class="text-sm text-gray-500">选择阈值进行调整</span>
+                    </div>
+
+                    <!-- 阈值选项区域，每个选项都是可交互的 -->
+                    <div id="threshold-options-container" class="flex space-x-4 justify-start">
+                        <!-- data-threshold 属性用于识别值 -->
+                        <div class="threshold-option interactive-item selected" data-threshold="0.03" data-item-type="threshold">0.03 (最灵敏)</div>
+                        <div class="threshold-option interactive-item" data-threshold="0.08" data-item-type="threshold">0.08 (标准)</div>
+                        <div class="threshold-option interactive-item" data-threshold="0.15" data-item-type="threshold">0.15 (宽松)</div>
+                        <div class="threshold-option interactive-item" data-threshold="0.30" data-item-type="threshold">0.30 (最宽松)</div>
+                    </div>
+                </div>
+
+                <div class="interactive-item flex justify-between items-center border-b border-white/10">
+                    <span>凝视追踪速度</span>
+                    <span class="text-gray-400">默认</span>
+                </div>
+                <div class="interactive-item flex justify-between items-center border-b-0">
+                    <span>辅助功能</span>
+                    <span class="text-gray-400">缩放, 语音控制</span>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- 2. 信息面板 (Messages Panel) -->
+    <div id="messages-panel" class="app-panel">
+        <div class="panel-content">
+            <div class="flex justify-between items-center mb-6">
+                <h1 class="text-4xl font-bold text-blue-400">信息</h1>
+                <button id="messages-close-btn" class="panel-close-btn cursor-pointer" data-item-type="close">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="w-6 h-6">
+                        <path d="M18 6 6 18" />
+                        <path d="m6 6 12 12" />
+                    </svg>
+                </button>
+            </div>
+            
+            <div class="text-xl font-bold text-gray-200 mt-8 mb-4">最近对话</div>
+            <div class="space-y-2">
+                <!-- interactive-item 类名用于通用追踪 -->
+                <div class="interactive-item flex items-center p-3 border-b border-white/10">
+                    <div class="w-10 h-10 bg-green-500 rounded-full flex items-center justify-center text-sm font-bold mr-4">J</div>
+                    <div class="flex-grow">
+                        <div class="font-bold">Jane 👨‍💻</div>
+                        <div class="text-sm text-gray-400 truncate">好呀，我很快会发给你新的代码片段...</div>
+                    </div>
+                    <div class="text-xs text-gray-500">10:00 AM</div>
+                </div>
+
+                <div class="interactive-item flex items-center p-3 border-b border-white/10">
+                    <div class="w-10 h-10 bg-yellow-500 rounded-full flex items-center justify-center text-sm font-bold mr-4">L</div>
+                    <div class="flex-grow">
+                        <div class="font-bold">产品经理</div>
+                        <div class="text-sm text-gray-400 truncate">下周的演示文稿准备得怎么样了？</div>
+                    </div>
+                    <div class="text-xs text-gray-500">昨天</div>
+                </div>
+                
+                <div class="interactive-item flex items-center p-3 border-b border-white/10">
+                    <div class="w-10 h-10 bg-red-500 rounded-full flex items-center justify-center text-sm font-bold mr-4">G</div>
+                    <div class="flex-grow">
+                        <div class="font-bold">家庭群组 🏡</div>
+                        <div class="text-sm text-gray-400 truncate">周末去露营的计划定了下来，请查看...</div>
+                    </div>
+                    <div class="text-xs text-gray-500">周二</div>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- 3. 备忘录面板 (Notes Panel) -->
+    <div id="notes-panel" class="app-panel">
+        <div class="panel-content">
+            <div class="flex justify-between items-center mb-6">
+                <h1 class="text-4xl font-bold text-yellow-300">备忘录</h1>
+                <button id="notes-close-btn" class="panel-close-btn cursor-pointer" data-item-type="close">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="w-6 h-6">
+                        <path d="M18 6 6 18" />
+                        <path d="m6 6 12 12" />
+                    </svg>
+                </button>
+            </div>
+
+            <div class="text-xl font-bold text-gray-200 mt-8 mb-4 flex justify-between items-center">
+                <span>我的笔记</span>
+                <!-- 新增按钮 (可交互) -->
+                <button class="interactive-item bg-yellow-300/20 text-yellow-300 text-sm font-medium py-1 px-3 border-0">
+                    + 新建笔记
+                </button>
+            </div>
+            <div class="space-y-2">
+                <!-- interactive-item 类名用于通用追踪 -->
+                <div class="interactive-item bg-gray-700/50 p-3">
+                    <div class="font-bold text-white">项目 A：需求调研总结</div>
+                    <div class="text-sm text-gray-400 mt-1">关键点：用户画像、痛点分析、MVP 范围...</div>
+                    <div class="text-xs text-gray-500 mt-2">11/30 上午 10:10</div>
+                </div>
+                
+                <div class="interactive-item bg-gray-700/50 p-3">
+                    <div class="font-bold text-white">周末购物清单</div>
+                    <div class="text-sm text-gray-400 mt-1">牛奶 x 2, 鸡蛋, 蔬菜, 面包...</div>
+                    <div class="text-xs text-gray-500 mt-2">昨天下午 4:30</div>
+                </div>
+
+                <div class="interactive-item bg-gray-700/50 p-3">
+                    <div class="font-bold text-white">Python 学习笔记</div>
+                    <div class="text-sm text-gray-400 mt-1">装饰器与生成器的用法回顾...</div>
+                    <div class="text-xs text-gray-500 mt-2">11/25</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+
+    <script>
+        const videoBackground = document.getElementById('video-background');
+        const statusText = document.getElementById('status-text');
+        const cameraStatus = document.getElementById('camera-status');
+        
+        const overlayCanvas = document.getElementById('overlay-canvas');
+        const ctx = overlayCanvas.getContext('2d');
+
+        const currentPinchThresholdEl = document.getElementById('current-pinch-threshold');
+
+        // --- Hand Tracking Constants ---
+        const THUMB_TIP = 4; 
+        const INDEX_FINGER_TIP = 8; 
+
+        // *** 核心参数: 捏合距离阈值 (标准化距离) ***
+        let PINCH_THRESHOLD_NORMALIZED = 0.15; 
+        
+        // ** Y 轴垂直偏移修正 (单位: 像素) **
+        const Y_OFFSET_PIXELS = 50; 
+        
+        // --- 通用状态变量 ---
+        let detector = null;
+        let lastPinchState = false; 
+        let isCameraLoaded = false;
+        let appIconWrappers = []; 
+        let hoveredIcon = null; 
+        
+        // 核心状态: 追踪当前打开的面板ID ('settings', 'messages', 'notes', or null)
+        let currentOpenPanel = null; 
+        
+        // 存储所有面板的可交互元素 (用于碰撞检测)
+        let interactiveElements = {
+            settings: [],
+            messages: [],
+            notes: []
+        };
+        let currentHoveredElement = null; // 追踪当前悬浮的元素 (在面板内)
+
+
+        // --- 核心工具函数 ---
+
+        /**
+         * 计算两个 3D 关键点之间的距离。
+         */
+        function getDistance3D(p1, p2) {
+            if (!p1 || !p2 || p1.x === undefined || p2.x === undefined || p1.y === undefined || p2.y === undefined) {
+                return 0;
+            }
+            const dx = p1.x - p2.x;
+            const dy = p1.y - p2.y;
+            const dz = (p1.z !== undefined && p2.z !== undefined) ? (p1.z - p2.z) : 0;
+            const sumOfSquares = dx * dx + dy * dy + dz * dz;
+            if (isNaN(sumOfSquares)) {
+                return 0;
+            }
+            return Math.sqrt(sumOfSquares);
+        }
+
+        /**
+         * 计算手掌大小用于归一化距离。
+         */
+        function getHandSize(keypoints) {
+            if (!keypoints || keypoints.length < 10) return 1;
+            const wrist = keypoints[0];
+            const middleMCP = keypoints[9];
+            if (!wrist || !middleMCP) return 1;
+            const size = getDistance3D(wrist, middleMCP);
+            return size > 0.01 ? size : 1; 
+        }
+        
+        /**
+         * 将关键点从 Canvas 坐标系转换到 DOM 坐标系 (Viewport)，并应用 Y 轴修正。
+         */
+        function toScreenCoordinates(keypoint) {
+            const videoWidth = overlayCanvas.width;
+            const viewportWidth = window.innerWidth;
+            const viewportHeight = window.innerHeight;
+
+            const normalizedX = keypoint.x / videoWidth;
+            const normalizedY = keypoint.y / overlayCanvas.height;
+
+            // 核心调整: 手动反转 X 坐标 (1 - normalizedX) 以匹配 CSS 镜像
+            const flippedNormalizedX = 1 - normalizedX;
+
+            const screenX = flippedNormalizedX * viewportWidth; 
+            let screenY = normalizedY * viewportHeight;
+            
+            // *** 应用垂直偏移修正 ***
+            screenY += Y_OFFSET_PIXELS;
+
+            return { x: screenX, y: screenY };
+        }
+
+        /**
+         * 计算所有图标的边界框，并在窗口大小变化时更新。
+         */
+        function getIconBoundingBoxes() {
+            appIconWrappers = Array.from(document.querySelectorAll('.app-icon-wrapper'));
+            appIconWrappers.forEach(wrapper => {
+                wrapper.boundingBox = wrapper.getBoundingClientRect();
+                wrapper.clickCount = 0;
+            });
+        }
+        
+        /**
+         * 通用函数: 计算所有面板内元素的边界框。
+         */
+        function updatePanelBoundingBoxes(panelId) {
+            const panel = document.getElementById(`${panelId}-panel`);
+            if (!panel) return;
+            
+            interactiveElements[panelId] = [];
+            
+            // 1. 关闭按钮 (使用 data-item-type="close" 标记)
+            const closeBtn = panel.querySelector('.panel-close-btn[data-item-type="close"]');
+            if (closeBtn) {
+                interactiveElements[panelId].push({
+                    element: closeBtn,
+                    boundingBox: closeBtn.getBoundingClientRect(),
+                    name: '关闭按钮' 
+                });
+            }
+
+            // 2. 所有可交互列表项 (使用 .interactive-item 标记)
+            const items = panel.querySelectorAll('.interactive-item');
+            items.forEach(item => {
+                let name = item.textContent.trim().split('\n')[0].trim();
+                name = name.length > 20 ? name.substring(0, 20) + '...' : name;
+                
+                // NEW: 额外存储阈值选项的值和类型
+                const thresholdValue = item.getAttribute('data-threshold');
+                const itemType = item.getAttribute('data-item-type');
+
+                interactiveElements[panelId].push({
+                    element: item,
+                    boundingBox: item.getBoundingClientRect(),
+                    name: name,
+                    thresholdValue: thresholdValue,
+                    itemType: itemType 
+                });
+            });
+        }
+
+
+        /**
+         * 启动图标动画
+         */
+        function startIconAnimation() {
+            appIconWrappers.forEach((wrapper, index) => {
+                setTimeout(() => {
+                    wrapper.classList.remove('initial-hidden');
+                }, index * 80); 
+            });
+        }
+
+
+        // --- UI / 面板管理 ---
+
+        function openPanel(panelId) {
+            if (currentOpenPanel && currentOpenPanel !== panelId) {
+                // 如果另一个面板已经打开，先关闭它
+                closePanel(currentOpenPanel);
+            }
+            
+            currentOpenPanel = panelId;
+            const panel = document.getElementById(`${panelId}-panel`);
+            const appName = document.querySelector(`[data-panel-id="${panelId}"]`).getAttribute('data-app-name');
+            
+            panel.classList.add('open');
+            
+            // 更新设置面板中的阈值显示（仅对设置面板）
+            if (panelId === 'settings') {
+                 // 确保当前选中的选项高亮
+                 updateThresholdUI(PINCH_THRESHOLD_NORMALIZED);
+            }
+
+            // 启动时更新元素的边界框
+            const updateBBoxes = () => updatePanelBoundingBoxes(panelId);
+            setTimeout(updateBBoxes, 500); // 延迟更新，确保动画结束后位置稳定
+            window.addEventListener('resize', updateBBoxes);
+            
+            updateStatus(`✅ [${appName}] 界面已展开。`, false); 
+        }
+
+        function closePanel(panelId) {
+            if (panelId === null) return;
+            
+            const panel = document.getElementById(`${panelId}-panel`);
+            panel.classList.remove('open');
+            
+            currentOpenPanel = null;
+            currentHoveredElement = null; // 重置悬浮状态
+            
+            window.removeEventListener('resize', () => updatePanelBoundingBoxes(panelId));
+
+            // 清理所有面板交互元素的临时状态
+            Object.values(interactiveElements).forEach(elements => {
+                 elements.forEach(itemData => {
+                     itemData.element.classList.remove('item-highlighted', 'pinching-feedback', 'clicked-feedback');
+                 });
+             });
+            
+            updateStatus(`✅ [${panelId.charAt(0).toUpperCase() + panelId.slice(1)}] 界面已通过捏合关闭。`, false);
+        }
+        
+        /**
+         * 更新状态文本。
+         */
+        function updateStatus(message, isPinching) {
+            // 添加 Y 轴修正提示
+            const offsetInfo = ` | Y-Offset: ${Y_OFFSET_PIXELS}px`;
+            statusText.innerHTML = message + offsetInfo; 
+            
+            if (isPinching) {
+                statusText.classList.remove('text-gray-400');
+                // 确保在捏合状态下保持青色
+                statusText.classList.add('text-cyan-300'); 
+            } else {
+                statusText.classList.remove('text-cyan-300');
+                statusText.classList.add('text-gray-400'); 
+            }
+        }
+
+        /**
+         * 模拟点击操作并更新 UI (针对图标)。
+         */
+        function handleIconClick(targetElement) {
+            if (!targetElement) return; 
+
+            const appName = targetElement.getAttribute('data-app-name');
+            const panelId = targetElement.getAttribute('data-panel-id');
+            targetElement.clickCount = (targetElement.clickCount || 0) + 1;
+            
+            // 添加短暂的点击反馈动画
+            // 确保应用在 app-icon-wrapper 上，同时也要应用在 app-icon 子元素上，以便背景色生效
+            targetElement.classList.add('clicked-feedback');
+            targetElement.querySelector('.app-icon').classList.add('clicked-feedback');
+            targetElement.classList.remove('pinching-feedback', 'hovered'); 
+            
+            setTimeout(() => {
+                targetElement.classList.remove('clicked-feedback');
+                targetElement.querySelector('.app-icon').classList.remove('clicked-feedback');
+            }, 300);
+
+            // 检查是否触发面板打开
+            if (panelId && panelId !== "none") {
+                openPanel(panelId);
+            } else {
+                updateStatus(`✅ [${appName}] 已启动 (模拟)！`, false);
+            }
+        }
+        
+        /**
+         * 更新设置面板中阈值选项的选中状态。
+         */
+        function updateThresholdUI(newThreshold) {
+            currentPinchThresholdEl.textContent = newThreshold.toFixed(2);
+            
+            const options = document.querySelectorAll('.threshold-option');
+            options.forEach(option => {
+                option.classList.remove('selected');
+                if (parseFloat(option.getAttribute('data-threshold')) === newThreshold) {
+                    option.classList.add('selected');
+                }
+            });
+        }
+        
+        /**
+         * 模拟点击操作并更新 UI (针对面板元素)。
+         */
+        function handlePanelItemClick(itemData) {
+            const element = itemData.element;
+            const name = itemData.name;
+            
+            // 视觉点击反馈
+            element.classList.remove('pinching-feedback', 'item-highlighted'); 
+            element.classList.add('clicked-feedback'); 
+            
+            setTimeout(() => {
+                element.classList.remove('clicked-feedback');
+                // 如果松开后仍在悬浮区域，重新应用高亮
+                if (currentHoveredElement === itemData) { 
+                     element.classList.add('item-highlighted');
+                }
+            }, 300);
+            
+            // 业务逻辑
+            if (element.id.endsWith('-close-btn')) {
+                closePanel(currentOpenPanel);
+            } else if (itemData.itemType === 'threshold' && itemData.thresholdValue) {
+                // 处理阈值选择
+                const newThreshold = parseFloat(itemData.thresholdValue);
+                PINCH_THRESHOLD_NORMALIZED = newThreshold;
+                updateThresholdUI(newThreshold);
+                updateStatus(`✅ 捏合阈值已设置为 ${newThreshold.toFixed(2)}。`, false);
+            } else {
+                updateStatus(`✅ 面板项 [${name}] 已激活！`, false);
+            }
+        }
+
+
+        // --- 摄像头与模型初始化 ---
+        
+        async function setupCamera() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                updateStatus('❌ 您的浏览器不支持摄像头功能。', false);
+                cameraStatus.textContent = '设备不支持 MediaDevices API。';
+                cameraStatus.classList.remove('hidden');
+                return;
+            }
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+                videoBackground.srcObject = stream;
+                videoBackground.style.display = 'block';
+
+                videoBackground.onloadedmetadata = () => {
+                    isCameraLoaded = true;
+                    overlayCanvas.width = videoBackground.videoWidth;
+                    overlayCanvas.height = videoBackground.videoHeight;
+                    
+                    videoBackground.play(); 
+                    
+                    getIconBoundingBoxes(); 
+                    window.addEventListener('resize', getIconBoundingBoxes); 
+                    startIconAnimation(); 
+                    
+                    loadModelAndStartDetection();
+                };
+
+            } catch (err) {
+                console.error("Camera access error:", err);
+                updateStatus('❌ 摄像头访问失败，请授权。', false);
+                cameraStatus.textContent = `错误信息: ${err.name} - ${err.message}`;
+                cameraStatus.classList.remove('hidden');
+            }
+        }
+
+        async function loadModelAndStartDetection() {
+            updateStatus('🤖 正在加载手部识别模型...', false);
+            try {
+                const model = handPoseDetection.SupportedModels.MediaPipeHands;
+                detector = await handPoseDetection.createDetector(model, {
+                    runtime: 'mediapipe',
+                    modelType: 'full', 
+                    solutionPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915'
+                });
+                updateStatus('✋ 模型加载成功。开始追踪手部...', false);
+                
+                requestAnimationFrame(detectHands);
+
+            } catch (error) {
+                console.error("Failed to load Hand Pose Detection model:", error);
+                updateStatus('❌ 模型加载失败。', false);
+                cameraStatus.textContent = '模型加载失败，请检查网络连接。';
+                cameraStatus.classList.remove('hidden');
+            }
+        }
+
+
+        // --- 主检测循环 ---
+
+        async function detectHands() {
+            
+            if (detector && isCameraLoaded) {
+                const hands = await detector.estimateHands(videoBackground, {
+                    flipHorizontal: false 
+                });
+
+                ctx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+                
+                let pinchDetected = false;
+                
+                if (hands.length > 0) {
+                    drawKeypoints(hands[0].keypoints, ctx);
+                    
+                    const hand = hands[0].keypoints;
+                    const thumbTip = hand[THUMB_TIP];
+                    const indexTip = hand[INDEX_FINGER_TIP];
+
+                    if (thumbTip && indexTip) {
+                        
+                        // --- 捏合距离计算 (COMMON) ---
+                        const rawDistance = getDistance3D(thumbTip, indexTip);
+                        const handSize = getHandSize(hand);
+                        const pinchDistance = rawDistance / handSize; 
+                        pinchDetected = pinchDistance < PINCH_THRESHOLD_NORMALIZED;
+                        
+                        // 调试信息显示 (COMMON)
+                        const distanceDebugInfo = 
+                            `<span class="text-white font-bold">Raw: ${rawDistance.toFixed(3)}</span> | ` +
+                            `Size: ${handSize.toFixed(3)} | ` +
+                            `Norm: <span class="${pinchDistance < PINCH_THRESHOLD_NORMALIZED ? 'text-green-400 font-bold' : 'text-cyan-300'}">${pinchDistance.toFixed(3)}</span> (Thr: ${PINCH_THRESHOLD_NORMALIZED.toFixed(2)})`;
+
+                        
+                        // --- 状态分支逻辑 ---
+                        if (currentOpenPanel) {
+                            // --- 应用面板交互逻辑 (设置, 信息, 备忘录) ---
+                            
+                            const elementsToTrack = interactiveElements[currentOpenPanel] || [];
+                            const fingerPosition = toScreenCoordinates(indexTip); 
+                            let newHoveredElement = null;
+                            
+                            // 1. 移除所有元素的非点击/捏合状态
+                            elementsToTrack.forEach(itemData => {
+                                if (!itemData.element.classList.contains('clicked-feedback')) {
+                                    itemData.element.classList.remove('item-highlighted', 'pinching-feedback');
+                                    // 针对阈值选项，恢复其默认或选中样式
+                                    if (itemData.itemType === 'threshold' && parseFloat(itemData.thresholdValue) !== PINCH_THRESHOLD_NORMALIZED) {
+                                         itemData.element.classList.remove('selected');
+                                    }
+                                }
+                            });
+                            
+                            // 2. 悬浮检测 (Hover Detection)
+                            elementsToTrack.forEach(itemData => {
+                                const bbox = itemData.boundingBox;
+                                // 扩大点击区域，便于手势选中
+                                const isHovering = fingerPosition.x >= bbox.left - 20 && 
+                                                   fingerPosition.x <= bbox.right + 20 &&
+                                                   fingerPosition.y >= bbox.top - 20 &&
+                                                   fingerPosition.y <= bbox.bottom + 20;
+
+                                if (isHovering) {
+                                    newHoveredElement = itemData;
+                                }
+                            });
+
+                            // 3. 应用悬浮/捏合状态
+                            if (newHoveredElement) {
+                                currentHoveredElement = newHoveredElement;
+                                
+                                if (pinchDetected) {
+                                    // 捏合一个元素
+                                    // 针对阈值选项，应用捏合样式
+                                    if (currentHoveredElement.itemType === 'threshold') {
+                                        currentHoveredElement.element.classList.remove('selected', 'item-highlighted');
+                                    } else {
+                                        currentHoveredElement.element.classList.remove('item-highlighted');
+                                    }
+                                    currentHoveredElement.element.classList.add('pinching-feedback'); 
+                                    
+                                    updateStatus(`[${currentHoveredElement.name}] 🤏 捏合持续中... | ${distanceDebugInfo}`, true);
+                                } else {
+                                    // 悬浮在一个元素上 (高亮)
+                                    // 针对阈值选项，应用默认高亮
+                                    if (currentHoveredElement.itemType === 'threshold') {
+                                        currentHoveredElement.element.classList.add('item-highlighted');
+                                    } else {
+                                        currentHoveredElement.element.classList.add('item-highlighted');
+                                    }
+                                    
+                                    updateStatus(`👆 悬浮在 [${currentHoveredElement.name}] 上。 | ${distanceDebugInfo}`, false);
+                                }
+
+                            } else {
+                                currentHoveredElement = null;
+                                // 未悬浮在任何元素上
+                                updateStatus(`[${currentOpenPanel.toUpperCase()}] ⚙️ 追踪中。捏合松开玻璃背景可关闭。 | ${distanceDebugInfo}`, pinchDetected);
+                            }
+                            
+                            // 4. 捏合松开 (Pinch Release) -> 激活/关闭
+                            if (!pinchDetected && lastPinchState) {
+                                if (currentHoveredElement) {
+                                    // 激活一个面板元素 (Click)
+                                    handlePanelItemClick(currentHoveredElement);
+                                } else {
+                                    // 在空白区域捏合松开 -> 关闭面板
+                                    closePanel(currentOpenPanel);
+                                }
+                            }
+                            
+                            // 5. 确保当前阈值在非悬浮时保持选中状态
+                            if (currentOpenPanel === 'settings') {
+                                document.querySelectorAll('.threshold-option').forEach(option => {
+                                    const val = parseFloat(option.getAttribute('data-threshold'));
+                                    if (val === PINCH_THRESHOLD_NORMALIZED && currentHoveredElement !== { element: option }) {
+                                        option.classList.add('selected');
+                                    }
+                                });
+                            }
+
+                        } else {
+                            // ** 图标交互逻辑 **
+                            
+                            let newHoveredIcon = null;
+
+                            // 1. HOVER DETECTION (使用食指尖)
+                            const fingerPosition = toScreenCoordinates(indexTip); 
+                            appIconWrappers.forEach(wrapper => {
+                                const bbox = wrapper.boundingBox;
+                                // 略微扩大凝视区
+                                const isHovering = fingerPosition.x >= bbox.left - 30 && 
+                                                   fingerPosition.x <= bbox.right + 30 &&
+                                                   fingerPosition.y >= bbox.top - 30 &&
+                                                   fingerPosition.y <= bbox.bottom + 30;
+
+                                if (isHovering) {
+                                    newHoveredIcon = wrapper;
+                                } else {
+                                    // 清除非悬浮图标的捏合/点击反馈
+                                    if (!wrapper.classList.contains('clicked-feedback')) {
+                                        wrapper.classList.remove('pinching-feedback', 'hovered');
+                                    }
+                                }
+                            });
+
+                            const currentClickTarget = newHoveredIcon;
+                            
+                            // 2. 应用悬浮状态
+                            if (newHoveredIcon) {
+                                newHoveredIcon.classList.add('hovered');
+                                hoveredIcon = newHoveredIcon; 
+                            } else {
+                                hoveredIcon = null;
+                            }
+                            
+                            // 3. PINCH ACTION
+                            if (pinchDetected && currentClickTarget) {
+                                // Pinch Start/Sustain
+                                currentClickTarget.classList.add('pinching-feedback'); 
+                                currentClickTarget.classList.remove('hovered'); 
+                                
+                                const appName = currentClickTarget.getAttribute('data-app-name');
+                                updateStatus(`[${appName}] 🤏 捏合持续中... | ${distanceDebugInfo}`, true);
+
+                            } else {
+                                // Pinch Release (Click Trigger)
+                                if (lastPinchState && currentClickTarget) {
+                                    handleIconClick(currentClickTarget);
+                                } else if (newHoveredIcon) {
+                                    const appName = newHoveredIcon.getAttribute('data-app-name');
+                                    updateStatus(`👆 悬浮在 [${appName}] 上。 | ${distanceDebugInfo}`, false);
+                                } else {
+                                    updateStatus(`✋ 手部追踪中。 | ${distanceDebugInfo}`, false);
+                                }
+                            }
+                        }
+                        
+                        lastPinchState = pinchDetected; // 统一更新捏合状态
+                        
+                    } else {
+                        updateStatus(currentOpenPanel ? `[${currentOpenPanel.toUpperCase()}] 界面已打开。请展示手部以关闭。` : '✋ 无法识别关键点 (拇指/食指)，请保持手部清晰。', false);
+                    }
+                } else {
+                    // 没有检测到手，重置状态
+                    if (lastPinchState) lastPinchState = false;
+                    
+                    // 清理所有面板交互元素的临时状态
+                    Object.values(interactiveElements).forEach(elements => {
+                         elements.forEach(itemData => {
+                             itemData.element.classList.remove('item-highlighted', 'pinching-feedback', 'clicked-feedback');
+                             // 针对阈值选项，恢复其选中状态
+                             if (itemData.itemType === 'threshold' && parseFloat(itemData.thresholdValue) === PINCH_THRESHOLD_NORMALIZED) {
+                                 itemData.element.classList.add('selected');
+                             }
+                         });
+                     });
+                    currentHoveredElement = null;
+                    
+                    // 清理图标的悬浮/捏合状态
+                    appIconWrappers.forEach(el => {
+                        el.classList.remove('pinching-feedback', 'hovered', 'clicked-feedback');
+                        const appIcon = el.querySelector('.app-icon');
+                        if (appIcon) appIcon.classList.remove('clicked-feedback');
+                    });
+
+                    updateStatus(currentOpenPanel ? `[${currentOpenPanel.toUpperCase()}] 界面已打开。请将手放入视野。` : '✋ 请将手放入摄像头视野内。', false);
+                }
+            }
+
+            // 循环调用
+            requestAnimationFrame(detectHands);
+        }
+
+
+        /**
+         * 在 Canvas 上绘制手部关键点和连接线。
+         */
+        function drawKeypoints(keypoints, ctx) {
+            if (!keypoints || keypoints.length === 0) return;
+
+            const videoWidth = overlayCanvas.width;
+            
+            // 核心修复函数: 将 X 坐标水平翻转，以匹配 CSS 镜像的视频画面
+            const getFlippedX = (x) => videoWidth - x; 
+
+            const connections = [
+                [0, 1], [1, 2], [2, 3], [3, 4], // 拇指
+                [0, 5], [5, 6], [6, 7], [7, 8], // 食指
+                [5, 9], [9, 10], [10, 11], [11, 12], // 中指
+                [9, 13], [13, 14], [14, 15], [15, 16], // 无名指
+                [13, 17], [17, 18], [18, 19], [19, 20], // 小指
+                [0, 17] // 掌骨
+            ];
+
+            // 绘制连接线 - 替换为青色/淡蓝色
+            ctx.strokeStyle = '#67e8f9'; 
+            ctx.lineWidth = 3;
+            for (const [start, end] of connections) {
+                const startPoint = keypoints[start];
+                const endPoint = keypoints[end];
+                if (startPoint && endPoint) {
+                    ctx.beginPath();
+                    // 应用 X 坐标翻转
+                    ctx.moveTo(getFlippedX(startPoint.x), startPoint.y);
+                    ctx.lineTo(getFlippedX(endPoint.x), endPoint.y);
+                    ctx.stroke();
+                }
+            }
+
+            // 绘制关键点 (节点) - 替换为白色
+            ctx.fillStyle = '#ffffff'; 
+            keypoints.forEach(keypoint => {
+                ctx.beginPath();
+                // 应用 X 坐标翻转
+                ctx.arc(getFlippedX(keypoint.x), keypoint.y, 5, 0, 2 * Math.PI);
+                ctx.fill();
+            });
+            
+            // 特别标记捏合点 (拇指和食指) - 捏合状态保持白色，非捏合改为青色
+            ctx.fillStyle = lastPinchState ? 'rgb(255, 255, 255)' : 'rgb(103, 232, 249)'; 
+            ctx.beginPath();
+            // 应用 X 坐标翻转
+            if (keypoints[THUMB_TIP]) {
+                ctx.arc(getFlippedX(keypoints[THUMB_TIP].x), keypoints[THUMB_TIP].y, 8, 0, 2 * Math.PI);
+                ctx.fill();
+            }
+            
+            ctx.beginPath();
+            // 应用 X 坐标翻转
+            if (keypoints[INDEX_FINGER_TIP]) {
+                ctx.arc(getFlippedX(keypoints[INDEX_FINGER_TIP].x), keypoints[INDEX_FINGER_TIP].y, 8, 0, 2 * Math.PI);
+                ctx.fill();
+            }
+        }
+
+        // 页面加载完成后启动摄像头和绑定事件
+        window.onload = function() {
+            // 绑定关闭按钮事件 (保留鼠标点击作为辅助)
+            document.getElementById('settings-close-btn').addEventListener('click', () => closePanel('settings'));
+            document.getElementById('messages-close-btn').addEventListener('click', () => closePanel('messages'));
+            document.getElementById('notes-close-btn').addEventListener('click', () => closePanel('notes'));
+            
+            // 启动摄像头和追踪流程
+            setupCamera();
+        };
+    </script>
+</body>
+</html>
